@@ -6,9 +6,11 @@ const tabColors = ['grey', 'yellow', 'blue', 'purple', 'green', 'red', 'pink', '
 let collapsed = false;
 
 
+const TAB_GROUP_ID_NONE = -1;
+
 const clearAllWindowKeys = () => {
-    syncStorage.removeAll('window:');
-    localStorage.removeAll('window:');
+    syncStorage.removePattern('window:');
+    localStorage.removePattern('window:');
 };
 
 function matchRuleShort(rule) {
@@ -216,6 +218,14 @@ const handleTab = async (tabId, retryCount = 3) => {
     try {
         const tab = await chrome.tabs.get(tabId);
         const windowId = tab.windowId;
+
+        // Leave tabs alone if they belong to a group that Acid Tabs did not create
+        // (e.g. grouped manually by the user or by another extension).
+        if (tab.groupId !== undefined && tab.groupId !== TAB_GROUP_ID_NONE) {
+            const acidTabGroups = await getAcidTabGroups(windowId);
+            if (!acidTabGroups.includes(tab.groupId)) return;
+        }
+
         const rules = await getGroupRules();
         const rule = checkForRuleMatch(tab.url, rules) || null;
         if (rule && !tab.pinned) {
@@ -312,6 +322,15 @@ const handleTabGroupUpdate = async (tabGroup) => {
     }
 };
 
+// Forget the rule -> group mapping once a group is gone, so that a stale entry
+// can never point at a group created later by the user or another extension.
+const handleTabGroupRemoved = async (tabGroup) => {
+    const entries = await localStorage.getAll(`window:${tabGroup.windowId}:rule:.*:groupId`);
+    const staleKeys = entries.filter(([k, v]) => v === tabGroup.id).map(([k, _]) => k);
+    if (staleKeys.length) await localStorage.remove(staleKeys);
+};
+
 if (chrome.tabGroups) {
     chrome.tabGroups.onUpdated.addListener(debounce(handleTabGroupUpdate, 100, { leading: true, trailing: false }));
+    chrome.tabGroups.onRemoved.addListener(handleTabGroupRemoved);
 }
