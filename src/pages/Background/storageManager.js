@@ -56,8 +56,7 @@ export class StorageManager {
         return new Promise((resolve) => {
             this.storageArea.get(null, (data) => {
                 const keys = Object.keys(data).filter((x) => x.startsWith(pattern));
-                this.storageArea.remove(keys);
-                resolve();
+                this.storageArea.remove(keys, resolve);
             });
         });
     };
