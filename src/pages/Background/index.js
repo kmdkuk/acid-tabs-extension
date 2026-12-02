@@ -8,9 +8,9 @@ let collapsed = false;
 
 const TAB_GROUP_ID_NONE = -1;
 
-const clearAllWindowKeys = () => {
-    syncStorage.removePattern('window:');
-    localStorage.removePattern('window:');
+const clearAllWindowKeys = async () => {
+    await syncStorage.removePattern('window:');
+    await localStorage.removePattern('window:');
 };
 
 function matchRuleShort(rule) {
@@ -46,7 +46,13 @@ const getAcidTabGroups = async (windowId = null) => {
     return windowGroupEntries.map(([k, v]) => v) || [];
 };
 
-const getTabGroup = async (id) => new Promise(resolve => chrome.tabGroups.get(id, resolve));
+const getTabGroup = async (id) => {
+    try {
+        return await chrome.tabGroups.get(id);
+    } catch (e) {
+        return null;
+    }
+};
 
 const updateTabGroups = async (args = {}) => {
     if (chrome.tabGroups) {
@@ -214,19 +220,49 @@ const alignTabs = async (windowId) => {
     }
 }
 
+// Find the rule an unmapped group was created for, judging by its title
+// (ignoring the " (n)" suffix added while collapsed) and color.
+const findRuleForGroup = (group, rules) => {
+    if (!group) return null;
+    const title = (group.title || '').replace(/ \(\d+\)$/, '');
+    return rules.find(r => r.name === title && getColorForRule(r, rules) === group.color) || null;
+};
+
+// Group ids change when Chrome restores groups after a restart, and groups made by
+// another install of Acid Tabs are not in our storage. Re-claim such groups when they
+// look like ours, so they are not mistaken for groups owned by someone else.
+// Returns true if the group should be treated as an Acid Tabs group.
+const adoptGroupIfOwned = async (windowId, groupId, rules) => {
+    const group = await getTabGroup(groupId);
+    const rule = findRuleForGroup(group, rules);
+    if (!rule) return false;
+
+    const mappedGroupId = await getGroupIdForRule(windowId, rule);
+    const mappedGroup = mappedGroupId !== undefined ? await getTabGroup(mappedGroupId) : null;
+    if (!mappedGroup || mappedGroup.windowId !== windowId) {
+        await setGroupIdForRule(rule, windowId, groupId);
+    }
+    // If another live group already holds this rule, the tab is merged into it below.
+    return true;
+};
+
 const handleTab = async (tabId, retryCount = 3) => {
     try {
         const tab = await chrome.tabs.get(tabId);
         const windowId = tab.windowId;
 
+        const rules = await getGroupRules();
+
         // Leave tabs alone if they belong to a group that Acid Tabs did not create
         // (e.g. grouped manually by the user or by another extension).
         if (tab.groupId !== undefined && tab.groupId !== TAB_GROUP_ID_NONE) {
             const acidTabGroups = await getAcidTabGroups(windowId);
-            if (!acidTabGroups.includes(tab.groupId)) return;
+            if (!acidTabGroups.includes(tab.groupId)) {
+                const adopted = await adoptGroupIfOwned(windowId, tab.groupId, rules);
+                if (!adopted) return;
+            }
         }
 
-        const rules = await getGroupRules();
         const rule = checkForRuleMatch(tab.url, rules) || null;
         if (rule && !tab.pinned) {
             const existingGroupId = await getGroupIdForRule(windowId, rule);
@@ -270,8 +306,10 @@ chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
     handleTab(tabId, 5)
 })
 
-chrome.runtime.onStartup.addListener(() => {
-    clearAllWindowKeys();
+chrome.runtime.onStartup.addListener(async () => {
+    await clearAllWindowKeys();
+    // Restored groups get new ids; re-claim them now that the old mappings are gone.
+    assignAllTabsInWindow();
 });
 
 // Scan all existing tabs and assign them
