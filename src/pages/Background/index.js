@@ -46,6 +46,42 @@ const getAcidTabGroups = async (windowId = null) => {
     return windowGroupEntries.map(([k, v]) => v) || [];
 };
 
+// Run a tab-moving operation (group/ungroup) only if the tab is still ours to move.
+// Every chrome.tabs.group / chrome.tabs.ungroup call must go through this.
+//
+// Callers decide what to do from a tab snapshot taken several awaits earlier. In the
+// meantime another extension (e.g. Claude in Chrome) may have put the tab into its own
+// group, so re-read the tab right before moving it and back off if it now belongs to a
+// group that Acid Tabs does not own. Nothing is awaited between the check and the move.
+//
+// Returns the operation's result, or undefined if the move was skipped.
+const moveTabIfStillOurs = async (tabId, initialGroupId, targetGroupId, operation) => {
+    const acidTabGroups = await getAcidTabGroups();
+    const tab = await chrome.tabs.get(tabId);
+    const currentGroupId = tab.groupId;
+
+    console.debug('[acid-tabs] move check', { tabId, initialGroupId, currentGroupId, targetGroupId });
+    if (currentGroupId !== initialGroupId) {
+        console.warn('[acid-tabs] groupId changed while handling tab', { tabId, initialGroupId, currentGroupId });
+    }
+
+    // initialGroupId has already been vetted by the caller (ungrouped, an Acid Tabs
+    // group, or a group just re-claimed by adoptGroupIfOwned), so an unchanged groupId is fine.
+    const isOurs = currentGroupId === TAB_GROUP_ID_NONE
+        || currentGroupId === initialGroupId
+        || (targetGroupId !== undefined && currentGroupId === targetGroupId)
+        || acidTabGroups.includes(currentGroupId);
+    if (!isOurs) {
+        console.warn('[acid-tabs] skip: tab is now in a group Acid Tabs does not own', { tabId, currentGroupId });
+        return undefined;
+    }
+    return operation(tab);
+};
+
+const ungroupTabIfStillOurs = (tabId, initialGroupId) =>
+    moveTabIfStillOurs(tabId, initialGroupId, undefined, (tab) =>
+        tab.groupId === TAB_GROUP_ID_NONE ? undefined : chrome.tabs.ungroup(tab.id));
+
 const getTabGroup = async (id) => {
     try {
         return await chrome.tabGroups.get(id);
@@ -86,7 +122,7 @@ const kickoutNonMatchingTabs = async () => {
         const tabsInGroup = allTabs.filter(t => t.groupId === tabGroupId)
         for (const tab of tabsInGroup) {
             const rule = checkForRuleMatch(tab.url, rules) || null;
-            if (!rule) await chrome.tabs.ungroup(tab.id)
+            if (!rule) await ungroupTabIfStillOurs(tab.id, tab.groupId)
         }
     }
 };
@@ -157,7 +193,11 @@ const clearOldEntries = async () => {
         const tabs = await new Promise(resolve => chrome.tabs.query({}, resolve));
         const tabsStillInGroup = tabs.filter(t => t.groupId === groupId)
         for (const tab of tabsStillInGroup) {
-            await new Promise(resolve => chrome.tabs.ungroup(tab.id, resolve));
+            try {
+                await ungroupTabIfStillOurs(tab.id, tab.groupId);
+            } catch (e) {
+                console.error(e.stack);
+            }
         }
     }
     const oldKeys = oldRuleGroupEntries.map(([k, _]) => k);
@@ -178,23 +218,22 @@ const updateTabGroupForRule = async (windowId, groupId, rule) => {
     }
 }
 
-const getOrCreateTabGroup = async (windowId, tabId, existingGroupId) => {
-    const createProperties = existingGroupId ? undefined : { windowId };
-    let groupId;
+// Returns the group the tab was put into, or undefined if the tab was left alone
+// because it has meanwhile been grouped by someone else.
+const getOrCreateTabGroup = async (windowId, tabId, existingGroupId, initialGroupId) => {
+    const createNewGroup = () =>
+        moveTabIfStillOurs(tabId, initialGroupId, undefined, () =>
+            chrome.tabs.group({ tabIds: tabId, createProperties: { windowId } }));
+
+    if (!existingGroupId) return createNewGroup();
     try {
-        groupId = await chrome.tabs.group({ tabIds: tabId, groupId: existingGroupId, createProperties })
+        return await moveTabIfStillOurs(tabId, initialGroupId, existingGroupId, () =>
+            chrome.tabs.group({ tabIds: tabId, groupId: existingGroupId }));
     } catch (e) {
         const isNoGroupError = e.message.startsWith('No group with id');
-        if (isNoGroupError) {
-            const createProperties = { windowId };
-            groupId = await chrome.tabs.group({ tabIds: tabId, createProperties });
-            return groupId
-        }
-
+        if (isNoGroupError) return createNewGroup();
         throw e
     }
-
-    return groupId;
 }
 
 const alignTabs = async (windowId) => {
@@ -266,7 +305,8 @@ const handleTab = async (tabId, retryCount = 3) => {
         const rule = checkForRuleMatch(tab.url, rules) || null;
         if (rule && !tab.pinned) {
             const existingGroupId = await getGroupIdForRule(windowId, rule);
-            const groupId = await getOrCreateTabGroup(windowId, tabId, existingGroupId);
+            const groupId = await getOrCreateTabGroup(windowId, tabId, existingGroupId, tab.groupId);
+            if (groupId === undefined) return;
 
             updateTabGroupForRule(windowId, groupId, rule)
             if (existingGroupId !== groupId) {
@@ -275,7 +315,7 @@ const handleTab = async (tabId, retryCount = 3) => {
         } else {
             const tabGroups = await getAcidTabGroups();
             const inAcidTabGroup = tabGroups.includes(tab.groupId);
-            if (inAcidTabGroup) await chrome.tabs.ungroup(tab.id);
+            if (inAcidTabGroup) await ungroupTabIfStillOurs(tab.id, tab.groupId);
         }
     } catch (e) {
         // Extra retry logic for dealing with cases where a tab is still being dragged by user
@@ -291,19 +331,36 @@ const handleTab = async (tabId, retryCount = 3) => {
 }
 
 
+// Coalesce bursts of events for the same tab (a navigation fires both onCommitted and
+// onUpdated, focus changes fire onActivated) into a single handleTab call. The delay
+// also gives other extensions time to finish grouping a tab before we look at it.
+const pendingTabTimers = new Map();
+const scheduleHandleTab = (tabId, delay, retryCount) => {
+    clearTimeout(pendingTabTimers.get(tabId));
+    pendingTabTimers.set(tabId, setTimeout(() => {
+        pendingTabTimers.delete(tabId);
+        handleTab(tabId, retryCount);
+    }, delay));
+};
+
 chrome.webNavigation.onCommitted.addListener(async ({ tabId, url }) => {
-    handleTab(tabId)
+    scheduleHandleTab(tabId, 100, 3)
 })
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
     if (changeInfo.url || changeInfo.groupId == -1) {
-        handleTab(tabId)
+        scheduleHandleTab(tabId, 100, 3)
     }
 })
 
 chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
     // Use larger retry count due to higher probability of user still dragging tab
-    handleTab(tabId, 5)
+    scheduleHandleTab(tabId, 500, 5)
+})
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+    clearTimeout(pendingTabTimers.get(tabId));
+    pendingTabTimers.delete(tabId);
 })
 
 chrome.runtime.onStartup.addListener(async () => {
